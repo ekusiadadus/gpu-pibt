@@ -1,0 +1,34 @@
+# Local environments and the pinned test checkout
+/.venv/
+/venv/
+/.reference/
+/.verify/
+/.env
+/.env.*
+!/.env.example
+
+# Python caches, coverage and packages
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+/dist/
+/build/
+
+# Native builds, profiling and local results
+*.so
+*.o
+*.a
+*.cubin
+*.ptx
+*.dSYM/
+*.nsys-rep
+*.ncu-rep
+/logs/
+*.log
+.DS_Store
