@@ -3,7 +3,10 @@
 A CUDA implementation of Priority Inheritance with Backtracking (PIBT) for
 multi-agent path finding on four-connected grids. CUDA computes distance
 fields and executes candidate ranking, priority inheritance, and backtracking.
-Python manages the solve loop, priorities, and optional scoring callbacks.
+For an unweighted solve, CUDA advances the entire trajectory, including
+priority updates and stopping at the goal. Python returns the joint path.
+Custom Python scoring, directed guidance and cooperative deadlines use
+step-by-step execution.
 
 The standard mode targets step-for-step compatibility with the authors'
 [public pypibt implementation](https://github.com/Kei18/pypibt).
@@ -61,6 +64,51 @@ For timed callers, `deadline` is an absolute `time.monotonic()` value.
 Call `warm_up()` before the first timed solve. The `gpu_pibt` logger emits
 debug timing for warmup, distance construction, and joint steps.
 
+## Route quality
+
+`run` follows one seeded trajectory. `run_best` evaluates the current RNG
+state and additional seeds in parallel on the GPU. For short portfolios it
+returns the winning trace in one pass. Large requests score bounded batches
+and replay the winner. Only the winner advances the solver's RNG and
+rejection counter.
+
+```python
+solver = CudaPIBT(grid, starts, goals, seed=0)
+trace = solver.run_best(100, seeds=range(1, 8), objective="sum_of_costs")
+```
+
+For completed routes, `sum_of_costs` minimizes the sum of the agents'
+final arrival times and breaks ties by makespan. An agent that leaves its
+goal and later returns has its arrival counted at the final return.
+`objective="makespan"` prioritizes the time when all agents reach their goals.
+For partial paths, both modes first minimize the number of unfinished agents,
+then the sum of their remaining grid distances. Exact ties retain the earliest
+candidate. These objectives select the best of the supplied candidates.
+Portfolio search supports unweighted standard and physical planning.
+
+## Concurrent and incremental planning
+
+Use one session per independent planning problem. Its snapshot contains the
+tick, positions, priorities, PCG64 state and exclusive-cell rejection count.
+
+```python
+from gpu_pibt.session import PlanningSession
+
+session = PlanningSession(grid, starts, goals, seed=42, physical=True)
+saved = session.snapshot()
+first = session.advance()
+session.restore(saved)
+assert session.advance() == first
+```
+
+Calls on one solver serialize access to its state. Concurrent advances on one
+session commit one tick each. A failed advance rolls back the session.
+Snapshots support replay on the originating session with the same grid,
+goals and scoring configuration. Independent instances use separate CUDA
+streams and can run on separate Python threads beside model inference on the
+same GPU. Use `snapshot()` for a consistent read across fields. Each host
+call waits for its planning result. The planner uses ordinary CUDA launches.
+
 ## Compare with the public implementation
 
 ```sh
@@ -88,9 +136,74 @@ The differential suite covers the following cases.
 - A 9,000-agent inheritance chain spanning multiple kernel launches.
 - Deadline behavior, distance-cache reuse, and independent solver instances on
   multiple threads.
+- Portfolio winners under both objectives, complete and partial paths, exact
+  ties, and continuation from an existing RNG state.
+- Same-session concurrent ticks, deterministic snapshot replay and rollback
+  after a failed advance.
 
-All 112 tests passed on a GeForce RTX 2060 with CUDA Toolkit 12.4 and NumPy
-2.4.2. Standard-mode assertions compare positions and PCG64 state exactly.
+Standard-mode assertions compare positions and PCG64 state exactly. To run
+the timing and quality benchmark or compare against an additional CPU
+implementation with the same physical-planner contract, use:
+
+```sh
+PYTHONPATH=.:.reference/pypibt/src .venv/bin/python -m benchmarks.planning
+PYTHONPATH=.:.reference/pypibt/src:/path/to/reference .venv/bin/python \
+    -m benchmarks.compare_reference reference_module:create_solver
+```
+
+The timing benchmark reports fresh solve times including distance construction
+and returning all positions to Python. It excludes one warmup per configuration
+and verifies the entire seeded path and final PCG64 state against the CPU
+implementation. The external comparison checks every joint move, RNG state
+and cumulative rejection count.
+
+To measure model inference alongside planning, pass a factory that loads your
+model on the planner's GPU and returns a zero-argument inference function.
+The function should synchronize its own CUDA stream before returning. The
+benchmark alternates inference alone and inference under the requested
+planning rate, and reports forward-pass p50/p95 and solve latency.
+
+```sh
+PYTHONPATH=.:.reference/pypibt/src:/path/to/model .venv/bin/python \
+    -m benchmarks.coexistence model_module:create_inference --agents 200 --hz 3
+```
+
+## Measured performance
+
+The table gives median milliseconds for a fresh 200-agent solve on
+`random-32-32-10-random-1.scen`, seed 0, with a limit of 500 steps. Timing
+includes distance construction and returning all 53 moves to Python. Each
+measurement used five trials after warmup, with no inference workload.
+
+| GPU | CPU reference | Previous CUDA (4a33d58) | Current CUDA | Current CUDA single step |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 2060 SUPER, WSL2 | 210.76 | 176.55 | 28.85 | 0.880 |
+| L4, Linux | 342.81 | 145.45 | 22.52 | 0.673 |
+
+The last column is the median warm `step` latency when the caller supplies
+positions and priorities each tick. Single-step performance depends on fleet
+size. For eight agents on the WSL2 host, a CPU step took 0.041 ms and a GPU
+step took 0.320 ms. The complete eight-agent solves took 10.05 ms and 6.65 ms
+respectively.
+
+On the 100-agent problem, exploring seeds 0 through 7 reduced the sum of
+final arrival times from 3,220 to 3,176 and the makespan from 62 to 54.
+On the 200-agent problem, minimizing the sum reduced it from 6,916 to
+6,913 while increasing makespan from 53 to 55. Choose the objective that
+matches how the routes will be used.
+
+With a 199k-parameter PyTorch policy on the same RTX 2060 SUPER, requesting
+three 200-agent solves per second gave a median solve time of 35.14 ms
+(previous CUDA build: 203.46 ms). Policy forward-pass p95 was 7.32 ms,
+compared with 7.33 ms for inference alone and 16.71 ms alongside the previous
+build. These figures are medians of three four-second trials per condition
+using a trained CNN/graph policy, fixed synthetic inputs and synchronized
+inference. Continuous planning increased inference p95 to 12.99 ms in a
+separate three-second-per-trial saturation test.
+
+The 137-test suite passed on both GPUs with CUDA Toolkit 12.4 builds. Actual
+throughput and latency depend on the map, number of agents, host, model and
+request rate.
 
 ## License
 

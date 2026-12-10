@@ -1,9 +1,14 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#include <cub/device/device_radix_sort.cuh>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -37,6 +42,16 @@ struct Device {
     void download(T *target, const Stream &stream) const {
         check(cudaMemcpyAsync(target, data, bytes, cudaMemcpyDeviceToHost, stream.value));
     }
+};
+
+template <class T>
+struct Pinned {
+    T *data{};
+    explicit Pinned(size_t count) {
+        check(cudaHostAlloc(reinterpret_cast<void **>(&data),
+                            count * sizeof(T), cudaHostAllocDefault));
+    }
+    ~Pinned() { if (data) cudaFreeHost(data); }
 };
 
 struct Candidate {
@@ -95,72 +110,104 @@ struct Step {
     int finished;
 };
 
-__device__ void push(
-    int agent, Step &step, Frame *stack, int *active, const Candidate *candidates
+__device__ __forceinline__ int packed_choice(unsigned choices, int index) {
+    return (choices >> (index * 4)) & 15;
+}
+
+__device__ __forceinline__ unsigned set_packed_choice(
+    unsigned choices, int index, int value
 ) {
-    Frame &frame = stack[step.depth++];
+    const unsigned shift = index * 4;
+    return (choices & ~(15u << shift)) | (static_cast<unsigned>(value) << shift);
+}
+
+__device__ unsigned candidate_rank_pack(const Candidate *row, int count) {
+    unsigned packed = static_cast<unsigned>(count) << 15;
+    for (int i = 0; i < count; ++i) {
+        int rank = 0;
+        for (int j = 0; j < count; ++j) {
+            rank += row[j].cost < row[i].cost ||
+                    (row[j].cost == row[i].cost &&
+                     row[j].nonpreferred < row[i].nonpreferred);
+        }
+        packed |= static_cast<unsigned>(rank) << (3 * i);
+    }
+    return packed;
+}
+
+__device__ void push(
+    int agent, Step &step, Frame *stack, int *active,
+    const Candidate *candidates, const unsigned *rank_packs
+) {
+    Frame frame{};
+    const int frame_index = step.depth++;
     frame.agent = agent;
     frame.next = 0;
     frame.count = 0;
     active[agent] = 1;
     const Candidate *row = candidates + static_cast<size_t>(agent) * 5;
-    while (frame.count < 5 && row[frame.count].cell >= 0) {
-        frame.choices[frame.count] = frame.count;
+    const unsigned ranks = rank_packs ? rank_packs[agent] : 0;
+    unsigned choices = 0;
+    const int count = rank_packs ? static_cast<int>((ranks >> 15) & 7) : 5;
+    while (frame.count < count && (rank_packs || row[frame.count].cell >= 0)) {
+        choices = set_packed_choice(choices, frame.count, frame.count);
         ++frame.count;
     }
     for (int i = frame.count - 1; i > 0; --i) {
         int j = step.rng.interval(i);
-        int choice = frame.choices[i];
-        frame.choices[i] = frame.choices[j];
-        frame.choices[j] = choice;
+        int choice = packed_choice(choices, i);
+        choices = set_packed_choice(choices, i, packed_choice(choices, j));
+        choices = set_packed_choice(choices, j, choice);
     }
     // Insertion sort is stable, so exact ties retain the shuffled order.
     for (int i = 1; i < frame.count; ++i) {
-        int choice = frame.choices[i];
-        const Candidate &candidate = row[choice];
+        int choice = packed_choice(choices, i);
         int j = i;
         while (j > 0) {
-            const Candidate &previous = row[frame.choices[j - 1]];
-            if (!(candidate.cost < previous.cost ||
-                  (candidate.cost == previous.cost &&
-                   candidate.nonpreferred < previous.nonpreferred))) {
+            int previous_choice = packed_choice(choices, j - 1);
+            bool before;
+            if (rank_packs) {
+                before = ((ranks >> (3 * choice)) & 7) <
+                         ((ranks >> (3 * previous_choice)) & 7);
+            } else {
+                const Candidate &candidate = row[choice];
+                const Candidate &previous = row[previous_choice];
+                before = candidate.cost < previous.cost ||
+                         (candidate.cost == previous.cost &&
+                          candidate.nonpreferred < previous.nonpreferred);
+            }
+            if (!before) {
                 break;
             }
-            frame.choices[j] = frame.choices[j - 1];
+            choices = set_packed_choice(choices, j, previous_choice);
             --j;
         }
-        frame.choices[j] = choice;
+        choices = set_packed_choice(choices, j, choice);
     }
+    for (int i = 0; i < frame.count; ++i)
+        frame.choices[i] = packed_choice(choices, i);
+    stack[frame_index] = frame;
 }
 
-__global__ void plan_step(
-    int cells, int agents, bool acyclic, bool initialize, const int *starts,
-    const int *order, const int *owners, const Candidate *candidates,
-    int *occupied, int *reserved, int *assigned, int *active, Frame *stack, Step *state
+__device__ void advance_search(
+    int agents, bool acyclic, const int *starts, const int *order,
+    const int *owners, const Candidate *candidates, const unsigned *rank_packs,
+    int *occupied,
+    int *reserved, int *assigned, int *active, Frame *stack, Step &device_step
 ) {
+    Step step = device_step;
     // One ordered inheritance chain. Reordering these writes changes seeded PIBT.
-    Step &step = *state;
-    if (initialize) {
-        for (int cell = 0; cell < cells; ++cell) {
-            occupied[cell] = -1;
-            reserved[cell] = -1;
-        }
-        for (int agent = 0; agent < agents; ++agent) {
-            occupied[starts[agent]] = agent;
-            assigned[agent] = -1;
-            active[agent] = 0;
-        }
-    }
     // Bound each launch, so the caller can check a cooperative deadline.
     for (int operation = 0; operation < 8192; ++operation) {
         if (step.depth == 0) {
             if (step.root == agents) {
                 step.finished = 1;
+                device_step = step;
                 return;
             }
             int agent = order[step.root++];
             if (assigned[agent] == -1) {
-                push(agent, step, stack, active, candidates);
+                push(agent, step, stack, active, candidates, rank_packs);
             }
             continue;
         }
@@ -196,13 +243,35 @@ __global__ void plan_step(
         assigned[agent] = target;
         reserved[target] = agent;
         if (occupant != -1 && assigned[occupant] == -1) {
-            push(occupant, step, stack, active, candidates);
+            push(occupant, step, stack, active, candidates, rank_packs);
         } else {
             while (step.depth > 0) {
                 active[stack[--step.depth].agent] = 0;
             }
         }
     }
+    device_step = step;
+}
+
+__global__ void plan_step(
+    int cells, int agents, bool acyclic, bool initialize, const int *starts,
+    const int *order, const int *owners, const Candidate *candidates,
+    const unsigned *rank_packs,
+    int *occupied, int *reserved, int *assigned, int *active, Frame *stack, Step *state
+) {
+    if (initialize) {
+        for (int cell = 0; cell < cells; ++cell) {
+            occupied[cell] = -1;
+            reserved[cell] = -1;
+        }
+        for (int agent = 0; agent < agents; ++agent) {
+            occupied[starts[agent]] = agent;
+            assigned[agent] = -1;
+            active[agent] = 0;
+        }
+    }
+    advance_search(agents, acyclic, starts, order, owners, candidates, rank_packs,
+                   occupied, reserved, assigned, active, stack, *state);
 }
 
 __device__ int neighbor(int cell, int dir, int height, int width) {
@@ -213,6 +282,133 @@ __device__ int neighbor(int cell, int dir, int height, int width) {
         case 2: return cell >= width ? cell - width : -1;
         default: return cell < (height - 1) * width ? cell + width : -1;
     }
+}
+
+__global__ void clear_fast(int cells, int agents, int *occupied, int *reserved,
+                           int *assigned, int *active) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < cells) {
+        occupied[index] = -1;
+        reserved[index] = -1;
+    }
+    if (index < agents) {
+        assigned[index] = -1;
+        active[index] = 0;
+    }
+}
+
+__global__ void prepare_fast(int height, int width, int agents, const uint8_t *grid,
+                             const double *distances, const int *starts,
+                             const double *priorities, const int *preferred,
+                             int *occupied, Candidate *candidates,
+                             unsigned *rank_packs, double *sort_keys,
+                             int *sort_values) {
+    int agent = blockIdx.x * blockDim.x + threadIdx.x;
+    if (agent >= agents) return;
+    const int cells = height * width;
+    const int origin = starts[agent];
+    // Match the sequential initializer if callers supply duplicate origins.
+    atomicMax(occupied + origin, agent);
+    const double priority = priorities[agent];
+    sort_keys[agent] = priority == 0.0 ? 0.0 : -priority;
+    sort_values[agent] = agent;
+    Candidate *row = candidates + static_cast<size_t>(agent) * 5;
+    row[0] = {origin, origin != preferred[agent],
+              distances ? distances[static_cast<size_t>(agent) * cells + origin] : 0.0};
+    int count = 1;
+    if (grid[origin]) {
+        for (int direction = 0; direction < 4; ++direction) {
+            int cell = neighbor(origin, direction, height, width);
+            if (cell >= 0 && grid[cell]) {
+                row[count++] = {cell, cell != preferred[agent],
+                    distances ? distances[static_cast<size_t>(agent) * cells + cell] : 0.0};
+            }
+        }
+    }
+    rank_packs[agent] = candidate_rank_pack(row, count);
+    for (; count < 5; ++count) row[count].cell = -1;
+}
+
+struct FastHandle {
+    int height, width, cells, agents;
+    bool acyclic;
+    Stream stream;
+    Device<uint8_t> grid;
+    Device<int> owner, origin, preferred, occupied, reserved, assigned, active;
+    Device<double> distance, priority, keys_in, keys_out;
+    Device<int> order_in, order_out;
+    Device<unsigned> rank_packs;
+    Device<Candidate> candidate;
+    Device<Frame> stack;
+    Device<Step> device_state;
+    Pinned<int> host_origin, host_preferred, host_output;
+    Pinned<double> host_priority;
+    Pinned<Step> host_state;
+    std::unique_ptr<Device<uint8_t>> sort_temp;
+    size_t sort_bytes{};
+    bool has_distances;
+
+    FastHandle(int h, int w, int n, bool is_acyclic, const uint8_t *passable,
+               const int *owners, const double *distances)
+        : height(h), width(w), cells(h * w), agents(n), acyclic(is_acyclic),
+          grid(cells), owner(cells), origin(n), preferred(n), occupied(cells),
+          reserved(cells), assigned(n), active(n),
+          distance(distances ? static_cast<size_t>(n) * cells : 1), priority(n),
+          keys_in(n), keys_out(n), order_in(n), order_out(n), rank_packs(n),
+          candidate(static_cast<size_t>(n) * 5), stack(n), device_state(1),
+          host_origin(n), host_preferred(n), host_output(n), host_priority(n),
+          host_state(1), has_distances(distances != nullptr) {
+        check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, keys_in.data,
+              keys_out.data, order_in.data, order_out.data, agents, 0, 64,
+              stream.value));
+        sort_temp = std::make_unique<Device<uint8_t>>(sort_bytes ? sort_bytes : 1);
+        grid.upload(passable, stream);
+        owner.upload(owners, stream);
+        if (distances) distance.upload(distances, stream);
+        stream.synchronize();
+    }
+};
+
+// Unit-cost maps need only visit each reachable cell once. One block owns
+// a goal and expands one BFS level at a time in shared memory.
+__global__ void unit_distances(
+    int height, int width, const uint8_t *passable, const int *goals, double *distances
+) {
+    extern __shared__ int storage[];
+    __shared__ int tail;
+    const int cells = height * width;
+    const size_t offset = static_cast<size_t>(blockIdx.x) * cells;
+    const uint8_t *grid = passable + offset;
+    int *distance = storage, *queue = storage + cells;
+    const int goal = goals[blockIdx.x];
+    for (int cell = threadIdx.x; cell < cells; cell += blockDim.x)
+        distance[cell] = -1;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        tail = grid[goal] ? 1 : 0;
+        if (tail) {
+            distance[goal] = 0;
+            queue[0] = goal;
+        }
+    }
+    __syncthreads();
+    for (int begin = 0, end = tail, depth = 1; begin < end; ++depth) {
+        // All lanes capture the same bounds before any lane appends entries.
+        __syncthreads();
+        for (int i = begin + threadIdx.x; i < end; i += blockDim.x) {
+            int cell = queue[i];
+            for (int direction = 0; direction < 4; ++direction) {
+                int dst = neighbor(cell, direction, height, width);
+                if (dst >= 0 && grid[dst] && atomicCAS(distance + dst, -1, depth) == -1)
+                    queue[atomicAdd(&tail, 1)] = dst;
+            }
+        }
+        __syncthreads();
+        begin = end;
+        end = tail;
+    }
+    for (int cell = threadIdx.x; cell < cells; cell += blockDim.x)
+        distances[offset + cell] = distance[cell] >= 0 ? distance[cell] : cells;
 }
 
 __global__ void distance_tables(
@@ -277,16 +473,21 @@ extern "C" int pibt_distances(
         Device<uint8_t> grid(cells * count);
         Device<int> goal(count);
         Device<double> weight(weights ? cells * 4 : 1);
-        Device<double> distances(cells * count), scratch(cells * count);
+        const bool shared_bfs = !weights && cells <= 4096;
+        Device<double> distances(cells * count), scratch(shared_bfs ? 1 : cells * count);
         grid.upload(grids, stream);
         goal.upload(goals, stream);
         if (weights) {
             weight.upload(weights, stream);
         }
-        distance_tables<<<count, 128, 0, stream.value>>>(
-            height, width, grid.data, goal.data, weights ? weight.data : nullptr,
-            distances.data, scratch.data
-        );
+        if (shared_bfs) {
+            unit_distances<<<count, 128, cells * 2 * sizeof(int), stream.value>>>(
+                height, width, grid.data, goal.data, distances.data);
+        } else {
+            distance_tables<<<count, 128, 0, stream.value>>>(
+                height, width, grid.data, goal.data, weights ? weight.data : nullptr,
+                distances.data, scratch.data);
+        }
         check(cudaGetLastError());
         distances.download(output, stream);
         stream.synchronize();
@@ -321,7 +522,8 @@ extern "C" int pibt_step(
         do {
             plan_step<<<1, 1, 0, stream.value>>>(
                 cells, agents, acyclic, initialize, origin.data, priority_order.data,
-                owner.data, candidate.data, occupied.data, reserved.data, assigned.data,
+                owner.data, candidate.data, nullptr, occupied.data, reserved.data,
+                assigned.data,
                 active.data, stack.data, device_state.data
             );
             check(cudaGetLastError());
@@ -343,3 +545,99 @@ extern "C" int pibt_step(
         return -1;
     }
 }
+
+extern "C" int pibt_create(
+    int height, int width, int agents, int acyclic, const uint8_t *grid,
+    const int *owners, const double *distances, void **handle,
+    char *error, size_t error_capacity
+) {
+    if (handle) *handle = nullptr;
+    try {
+        if (!handle || !grid || !owners || height <= 0 || width <= 0 ||
+            agents <= 0 || static_cast<size_t>(height) * width >=
+                static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("invalid fast PIBT dimensions or input");
+        }
+        *handle = new FastHandle(height, width, agents, acyclic != 0,
+                                 grid, owners, distances);
+        return 0;
+    } catch (const std::exception &exception) {
+        if (error && error_capacity)
+            std::snprintf(error, error_capacity, "%s", exception.what());
+        return -1;
+    }
+}
+
+extern "C" void pibt_destroy(void *handle) {
+    delete static_cast<FastHandle *>(handle);
+}
+
+extern "C" int pibt_fast_step(
+    void *handle, const int *origins, const double *priorities,
+    const int *preferred, Random *random, int *output, int *rejected,
+    double timeout_seconds, char *error, size_t error_capacity
+) {
+    try {
+        if (!handle || !origins || !priorities || !preferred || !random ||
+            !output || !rejected)
+            throw std::invalid_argument("null fast PIBT step input");
+        auto &fast = *static_cast<FastHandle *>(handle);
+        const auto start = Clock::now();
+        for (int agent = 0; agent < fast.agents; ++agent) {
+            if (origins[agent] < 0 || origins[agent] >= fast.cells ||
+                !std::isfinite(priorities[agent]))
+                throw std::invalid_argument("invalid origin or nonfinite priority");
+        }
+        std::memcpy(fast.host_origin.data, origins, fast.origin.bytes);
+        std::memcpy(fast.host_priority.data, priorities, fast.priority.bytes);
+        std::memcpy(fast.host_preferred.data, preferred, fast.preferred.bytes);
+        *fast.host_state.data = Step{*random, 0, 0, 0, 0};
+        fast.origin.upload(fast.host_origin.data, fast.stream);
+        fast.priority.upload(fast.host_priority.data, fast.stream);
+        fast.preferred.upload(fast.host_preferred.data, fast.stream);
+        fast.device_state.upload(fast.host_state.data, fast.stream);
+        const int block = 256;
+        const int extent = fast.cells > fast.agents ? fast.cells : fast.agents;
+        clear_fast<<<(extent + block - 1) / block, block, 0, fast.stream.value>>>(
+            fast.cells, fast.agents, fast.occupied.data, fast.reserved.data,
+            fast.assigned.data, fast.active.data);
+        check(cudaGetLastError());
+        prepare_fast<<<(fast.agents + block - 1) / block, block, 0, fast.stream.value>>>(
+            fast.height, fast.width, fast.agents, fast.grid.data,
+            fast.has_distances ? fast.distance.data : nullptr,
+            fast.origin.data, fast.priority.data, fast.preferred.data,
+            fast.occupied.data, fast.candidate.data, fast.rank_packs.data,
+            fast.keys_in.data,
+            fast.order_in.data);
+        check(cudaGetLastError());
+        check(cub::DeviceRadixSort::SortPairs(
+            fast.sort_temp->data, fast.sort_bytes, fast.keys_in.data,
+            fast.keys_out.data, fast.order_in.data, fast.order_out.data,
+            fast.agents, 0, 64, fast.stream.value));
+        do {
+            plan_step<<<1, 1, 0, fast.stream.value>>>(
+                fast.cells, fast.agents, fast.acyclic, false, fast.origin.data,
+                fast.order_out.data, fast.owner.data, fast.candidate.data,
+                fast.rank_packs.data,
+                fast.occupied.data, fast.reserved.data, fast.assigned.data,
+                fast.active.data, fast.stack.data, fast.device_state.data);
+            check(cudaGetLastError());
+            fast.device_state.download(fast.host_state.data, fast.stream);
+            fast.assigned.download(fast.host_output.data, fast.stream);
+            fast.stream.synchronize();
+            if (timeout_seconds >= 0 &&
+                std::chrono::duration<double>(Clock::now() - start).count() >= timeout_seconds)
+                return 1;
+        } while (!fast.host_state.data->finished);
+        std::memcpy(output, fast.host_output.data, fast.assigned.bytes);
+        *random = fast.host_state.data->rng;
+        *rejected = fast.host_state.data->rejected;
+        return 0;
+    } catch (const std::exception &exception) {
+        if (error && error_capacity)
+            std::snprintf(error, error_capacity, "%s", exception.what());
+        return -1;
+    }
+}
+
+#include "portfolio.cuh"

@@ -7,10 +7,11 @@ import logging
 import math
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -52,6 +53,16 @@ def _library() -> ctypes.CDLL:
         [integer] * 3 + [pointer] * 7 + [ctypes.c_double, pointer, ctypes.c_size_t]
     )
     lib.pibt_step.restype = integer
+    lib.pibt_create.argtypes = [integer] * 4 + [pointer] * 5 + [ctypes.c_size_t]
+    lib.pibt_create.restype = integer
+    lib.pibt_destroy.argtypes = [pointer]
+    lib.pibt_destroy.restype = None
+    lib.pibt_fast_step.argtypes = [pointer] * 7 + [
+        ctypes.c_double,
+        pointer,
+        ctypes.c_size_t,
+    ]
+    lib.pibt_fast_step.restype = integer
     return lib
 
 
@@ -64,6 +75,14 @@ def _call(name: str, *args: object) -> None:
         raise RuntimeError(f"CUDA PIBT {name}: {error.value.decode(errors='replace')}")
 
 
+def _binary64_priority(value: float) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, np.floating):
+        return value.dtype.itemsize <= 8 and math.isfinite(value)
+    return isinstance(value, (int, np.integer)) and abs(int(value)) <= 2**53
+
+
 def _remaining(deadline: float | None) -> float:
     if deadline is None:
         return -1.0
@@ -71,6 +90,19 @@ def _remaining(deadline: float | None) -> float:
     if remaining <= 0:
         raise TimeoutError(_TIMEOUT)
     return remaining
+
+
+def _serialized(method: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(method)
+    def call(self: CudaPIBT, *args: Any, **kwargs: Any) -> Any:
+        if not self._state_lock.acquire(timeout=_remaining(self._deadline)):
+            raise TimeoutError(_TIMEOUT)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._state_lock.release()
+
+    return call
 
 
 def _inside(cell: Cell, shape: tuple[int, int]) -> bool:
@@ -121,9 +153,15 @@ def _build_distances(tables: Sequence[CudaDistance], deadline: float | None) -> 
             if _inside(src, (height, width)) and delta in _STEPS:
                 weights[*src, _STEPS.index(delta)] = weight
 
-    for offset in range(0, len(pending), 32):
+    # Bound the transient working set, and check timed solves between batches.
+    batch_size = (
+        32
+        if deadline is not None
+        else max(1, min(256, (16 << 20) // (17 * height * width)))
+    )
+    for offset in range(0, len(pending), batch_size):
         _remaining(deadline)
-        batch = pending[offset : offset + 32]
+        batch = pending[offset : offset + batch_size]
         grids = np.asarray([table.grid for table in batch], dtype=np.uint8, order="C")
         goals = np.array(
             [table.goal[0] * width + table.goal[1] for table in batch], dtype=np.int32
@@ -221,8 +259,9 @@ class CudaPIBT:
         self._score = score
         self._preferred = preferred
         self._guidance = guidance
+        self._exclusive = owners = exclusive or {}
+        self._owns_tables = dist_tables is None
         self._owners = np.full(grid.shape, self.N, dtype=np.int32)
-        owners = exclusive or {}
         for cell, owner in owners.items():
             if _inside(cell, grid.shape):
                 self._owners[cell] = owner if 0 <= owner < self.N else -1
@@ -251,20 +290,137 @@ class CudaPIBT:
                     raise ValueError("Distance table must match the solver guidance")
             self._tables = dist_tables
         self._distances_ready = False
+        self._state_lock = threading.RLock()
+        self._fast_handle = ctypes.c_void_p()
+        self._fast_finalizer: weakref.finalize | None = None
+        self._grid_snapshot = np.ascontiguousarray(grid, dtype=np.uint8).copy()
+        self._fast_values: tuple[np.ndarray, ...] = ()
+        self._fast_origins = np.empty(self.N, dtype=np.int32)
+        self._fast_priorities = np.empty(self.N, dtype=np.float64)
+        self._fast_preferred = np.empty(self.N, dtype=np.int32)
+        self._fast_random = np.empty(6, dtype=np.uint64)
+        self._fast_output = np.empty(self.N, dtype=np.int32)
+
+    def _close_fast_handle(self) -> None:
+        if self._fast_finalizer is not None:
+            self._fast_finalizer()
+            self._fast_finalizer = None
+        self._fast_handle = ctypes.c_void_p()
+
+    def _step_fast(self, positions: list[Cell], priorities: list[float]) -> list[Cell]:
+        started = time.perf_counter()
+        height, width = self.grid.shape
+        tables = self.dist_tables
+        grid = self._grid_snapshot
+        values = tuple(table._values for table in tables)
+        assert all(value is not None for value in values)
+        if self._fast_finalizer is not None and any(
+            old is not new for old, new in zip(self._fast_values, values, strict=True)
+        ):
+            self._close_fast_handle()
+        if self._fast_finalizer is None:
+            distances = np.ascontiguousarray(np.stack(values), dtype=np.float64)
+            handle = ctypes.c_void_p()
+            _call(
+                "pibt_create",
+                height,
+                width,
+                self.N,
+                int(self._physical),
+                grid.ctypes.data,
+                self._owners.ctypes.data,
+                distances.ctypes.data,
+                ctypes.byref(handle),
+            )
+            self._fast_handle = handle
+            self._fast_finalizer = weakref.finalize(
+                self, _library().pibt_destroy, handle
+            )
+            self._fast_values = values
+        for agent, origin in enumerate(positions):
+            if not _inside(origin, self.grid.shape):
+                raise IndexError(
+                    f"PIBT start {origin} is outside grid {self.grid.shape}"
+                )
+            self._fast_origins[agent] = origin[0] * width + origin[1]
+            keep = None if self._preferred is None else self._preferred[agent]
+            self._fast_preferred[agent] = (
+                keep[0] * width + keep[1]
+                if keep is not None and _inside(keep, self.grid.shape)
+                else -1
+            )
+            self._fast_priorities[agent] = priorities[agent]
+        self._fast_random[:] = _encode_rng(self.rng)
+        rejected = ctypes.c_int()
+        prepared = time.perf_counter()
+        _call(
+            "pibt_fast_step",
+            self._fast_handle,
+            self._fast_origins.ctypes.data,
+            self._fast_priorities.ctypes.data,
+            self._fast_preferred.ctypes.data,
+            self._fast_random.ctypes.data,
+            self._fast_output.ctypes.data,
+            ctypes.byref(rejected),
+            _remaining(self._deadline),
+        )
+        _remaining(self._deadline)
+        _restore_rng(self.rng, self._fast_random)
+        self.exclusive_rejections += rejected.value
+        logger.debug(
+            "pibt_cuda_fast_step agents=%d physical=%s rejected=%d "
+            "prepare_ms=%.3f cuda_ms=%.3f",
+            self.N,
+            self._physical,
+            rejected.value,
+            (prepared - started) * 1000,
+            (time.perf_counter() - prepared) * 1000,
+        )
+        return [divmod(int(cell), width) for cell in self._fast_output]
+
+    def _refresh_grid(self) -> None:
+        grid = np.ascontiguousarray(self.grid, dtype=np.uint8)
+        if np.array_equal(grid, self._grid_snapshot):
+            return
+        self._close_fast_handle()
+        self._grid_snapshot = grid.copy()
+        for agent, table in enumerate(self._tables):
+            if table.grid is self.grid:
+                table._values = None
+            elif self._owns_tables:
+                table.grid[...] = self.grid
+                for cell, owner in self._exclusive.items():
+                    if (
+                        owner != agent
+                        and cell != table.goal
+                        and _inside(cell, self.grid.shape)
+                    ):
+                        table.grid[cell] = False
+                table._values = None
+        self._distances_ready = False
 
     @property
+    @_serialized
     def dist_tables(self) -> list[CudaDistance]:
+        self._refresh_grid()
         if not self._distances_ready:
             _build_distances(self._tables, self._deadline)
             self._distances_ready = True
         return self._tables
 
+    @_serialized
     def step(self, positions: list[Cell], priorities: list[float]) -> list[Cell]:
         _remaining(self._deadline)
         if len(positions) != self.N or len(priorities) != self.N:
             raise ValueError("PIBT requires a position and priority for every agent")
         if not self.N:
             return []
+        if (
+            self._score is None
+            and self._guidance is None
+            and all(_binary64_priority(priority) for priority in priorities)
+        ):
+            return self._step_fast(positions, priorities)
         started = time.perf_counter()
         width = self.grid.shape[1]
         origins = np.empty(self.N, dtype=np.int32)
@@ -325,8 +481,19 @@ class CudaPIBT:
         )
         return [divmod(int(cell), width) for cell in output]
 
+    @_serialized
     def run(self, max_timestep: int = 1000) -> list[list[Cell]]:
         """Return configurations through goal arrival or the step limit."""
+        if (
+            0 < max_timestep <= 2**31 - 1
+            and self.N
+            and self._score is None
+            and self._guidance is None
+            and self._deadline is None
+        ):
+            from .portfolio import solve_portfolio
+
+            return solve_portfolio(self, max_timestep, seeds=())
         priorities = [
             table.get(start) / self.grid.size
             for table, start in zip(self.dist_tables, self.starts, strict=True)
@@ -346,9 +513,30 @@ class CudaPIBT:
                 )
         return trace
 
+    @_serialized
+    def run_best(
+        self,
+        max_timestep: int = 1000,
+        *,
+        seeds: Sequence[int],
+        objective: str = "sum_of_costs",
+    ) -> list[list[Cell]]:
+        """Select the best valid trace from the baseline and requested seeds."""
+        if (
+            self._score is not None
+            or self._guidance is not None
+            or self._deadline is not None
+        ):
+            raise ValueError(
+                "run_best requires distance scores without guidance or deadline"
+            )
+        from .portfolio import solve_portfolio
+
+        return solve_portfolio(self, max_timestep, seeds=seeds, objective=objective)
+
 
 def warm_up() -> None:
-    """Initialize the CUDA context and launch each kernel before planning."""
+    """Initialize the CUDA context and exercise the standard planning paths."""
     global _warmed_up
     with _WARMUP_LOCK:
         if _warmed_up:
@@ -357,6 +545,7 @@ def warm_up() -> None:
         cell = [(0, 0)]
         solver = CudaPIBT(np.ones((1, 1), dtype=bool), cell, cell)
         solver.step(cell, [0.0])
+        solver.run(1)
         _warmed_up = True
         logger.debug(
             "pibt_cuda_warmup elapsed_ms=%.3f", (time.perf_counter() - started) * 1000

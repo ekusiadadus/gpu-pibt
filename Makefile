@@ -7,7 +7,7 @@ REFERENCE_COMMIT := a3c97f60413c6619a29a5022969896bc54877edc
 .PHONY: all reference test clean
 all: gpu_pibt/libgpu_pibt.so
 
-gpu_pibt/libgpu_pibt.so: gpu_pibt/kernels.cu
+gpu_pibt/libgpu_pibt.so: gpu_pibt/kernels.cu gpu_pibt/portfolio.cuh
 	$(NVCC) -arch=$(CUDA_ARCH) -std=c++17 -O3 --fmad=false -Xcompiler=-fPIC --shared -o $@ $<
 
 reference:

@@ -141,3 +141,22 @@ def test_independent_solvers_on_multiple_threads():
     with ThreadPoolExecutor(max_workers=4) as executor:
         actual = list(executor.map(lambda seed: run(CudaPIBT, seed), seeds))
     assert actual == expected
+
+
+def test_exact_ordering_for_large_integer_priorities():
+    grid = np.ones((1, 3), dtype=bool)
+    starts = [(0, 0), (0, 2)]
+    goals = [(0, 1), (0, 1)]
+    priorities = [2**53, 2**53 + 1]
+    gpu = CudaPIBT(grid, starts, goals)
+    cpu = PIBT(grid, starts, goals)
+    assert gpu.step(starts, priorities) == cpu.step(starts, priorities)
+    assert gpu.rng.bit_generator.state == cpu.rng.bit_generator.state
+
+
+def test_run_large_budget_stops_on_arrival():
+    grid = np.ones((1, 3), dtype=bool)
+    starts, goals = [(0, 0)], [(0, 2)]
+    assert CudaPIBT(grid, starts, goals).run(1 << 40) == PIBT(grid, starts, goals).run(
+        1 << 40
+    )
