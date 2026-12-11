@@ -194,9 +194,7 @@ For callers that reuse distance tables and request one joint move at a time,
 warm `step()` latency has a different crossover. On WSL2, CPU and CUDA took
 0.041 and 0.320 ms at 8 agents, 0.536 and 0.574 ms at 100 agents, and
 1.111 and 0.880 ms at 200 agents. On the L4 host, a warm 200-agent step
-took 1.789 ms on CPU and 0.673 ms on GPU. The previous CUDA revision
-(`4a33d58`) took 176.55 ms on WSL2 and 145.45 ms on L4 for the full
-200-agent solve.
+took 1.789 ms on CPU and 0.673 ms on GPU.
 
 ### Route quality
 
@@ -230,10 +228,7 @@ returned the whole path and RNG state to the parent. This brought inference
 p95 down to 5.8 ms, but the CPU worker completed only 5–9 of the requested
 12 plans. CUDA completed all 12 in every trial of both comparisons.
 
-In an earlier comparison at the same request rate, the previous CUDA build
-took 203.46 ms per solve with 16.71 ms inference p95. The current build
-took 35.14 ms with 7.32 ms inference p95 (7.33 ms for inference alone).
-With continuous planning, inference p95 rose to 12.99 ms in a separate
+With continuous CUDA planning, inference p95 was 12.99 ms in a separate
 three-second-per-trial saturation test.
 
 The 137-test suite passed on both GPUs with CUDA Toolkit 12.4 builds. Actual
