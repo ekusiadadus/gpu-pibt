@@ -170,21 +170,35 @@ PYTHONPATH=.:.reference/pypibt/src:/path/to/model .venv/bin/python \
 
 ## Measured performance
 
-The table gives median milliseconds for a fresh 200-agent solve on
-`random-32-32-10-random-1.scen`, seed 0, with a limit of 500 steps. Timing
-includes distance construction and returning all 53 moves to Python. Each
-measurement used five trials after warmup, with no inference workload.
+### CPU and CUDA planning
 
-| GPU | CPU reference | Previous CUDA (4a33d58) | Current CUDA | Current CUDA single step |
-| --- | ---: | ---: | ---: | ---: |
-| RTX 2060 SUPER, WSL2 | 210.76 | 176.55 | 28.85 | 0.880 |
-| L4, Linux | 342.81 | 145.45 | 22.52 | 0.673 |
+For 200 agents, CUDA generated the complete 53-step path **7.31× faster**
+than the pinned Python `pypibt` reference on WSL2 and **15.22× faster** on
+the L4 host. Both planners produced identical paths and final PCG64 states
+at every fleet size tested.
 
-The last column is the median warm `step` latency when the caller supplies
-positions and priorities each tick. Single-step performance depends on fleet
-size. For eight agents on the WSL2 host, a CPU step took 0.041 ms and a GPU
-step took 0.320 ms. The complete eight-agent solves took 10.05 ms and 6.65 ms
-respectively.
+The table shows median milliseconds per fresh solve over five trials after
+warmup. Each trial used seed 0, the first N agents from
+`random-32-32-10-random-1.scen`, a limit of 500 steps and no inference
+workload. Timings include building distance tables and returning the complete
+path to Python. Each speedup uses the CPU on the same host.
+
+| Agents | Ryzen 9 3900X (ms) | RTX 2060 SUPER (ms) | WSL2 speedup | Xeon (ms) | L4 (ms) | Linux speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 10.048 | 6.651 | 1.51× | 15.819 | 3.678 | 4.30× |
+| 32 | 36.135 | 9.897 | 3.65× | 58.455 | 5.952 | 9.82× |
+| 100 | 115.794 | 19.613 | 5.90× | 183.228 | 14.395 | 12.73× |
+| 200 | 210.764 | 28.846 | 7.31× | 342.811 | 22.523 | 15.22× |
+
+For callers that reuse distance tables and request one joint move at a time,
+warm `step()` latency has a different crossover. On WSL2, CPU and CUDA took
+0.041 and 0.320 ms at 8 agents, 0.536 and 0.574 ms at 100 agents, and
+1.111 and 0.880 ms at 200 agents. On the L4 host, a warm 200-agent step
+took 1.789 ms on CPU and 0.673 ms on GPU. The previous CUDA revision
+(`4a33d58`) took 176.55 ms on WSL2 and 145.45 ms on L4 for the full
+200-agent solve.
+
+### Route quality
 
 On the 100-agent problem, exploring seeds 0 through 7 reduced the sum of
 final arrival times from 3,220 to 3,176 and the makespan from 62 to 54.
@@ -192,14 +206,35 @@ On the 200-agent problem, minimizing the sum reduced it from 6,916 to
 6,913 while increasing makespan from 53 to 55. Choose the objective that
 matches how the routes will be used.
 
-With a 199k-parameter PyTorch policy on the same RTX 2060 SUPER, requesting
-three 200-agent solves per second gave a median solve time of 35.14 ms
-(previous CUDA build: 203.46 ms). Policy forward-pass p95 was 7.32 ms,
-compared with 7.33 ms for inference alone and 16.71 ms alongside the previous
-build. These figures are medians of three four-second trials per condition
-using a trained CNN/graph policy, fixed synthetic inputs and synchronized
-inference. Continuous planning increased inference p95 to 12.99 ms in a
-separate three-second-per-trial saturation test.
+### Planning alongside model inference
+
+A trained 199k-parameter PyTorch CNN/graph policy ran continuously on the
+RTX 2060 SUPER with fixed synthetic inputs. A separate Python thread timed
+each forward pass through CUDA stream synchronization. Planning requested
+one fresh 200-agent path three times per second. Each condition ran for
+three four-second trials. Latency columns give the median of the three
+per-trial percentiles. The last column shows the observed completion counts
+against a target of 12 per trial.
+
+| Comparison | Planner | Solve p50 (ms) | Inference p95 (ms) | Plans per trial |
+| --- | --- | ---: | ---: | ---: |
+| A | Inference alone | — | 7.14 | 0 |
+| A | CPU, same process | 322.8 | 338.49 | 12 |
+| A | CUDA, same process | 38.0 | 8.15 | 12 |
+| B | CPU, separate process | 368.1 | 5.75 | 5–9 |
+| B | CUDA, same process | 39.7 | 7.31 | 12 |
+
+Comparison A ran planning and inference on different threads in one Python
+process. Comparison B gave CPU planning a persistent worker process and
+returned the whole path and RNG state to the parent. This brought inference
+p95 down to 5.8 ms, but the CPU worker completed only 5–9 of the requested
+12 plans. CUDA completed all 12 in every trial of both comparisons.
+
+In an earlier comparison at the same request rate, the previous CUDA build
+took 203.46 ms per solve with 16.71 ms inference p95. The current build
+took 35.14 ms with 7.32 ms inference p95 (7.33 ms for inference alone).
+With continuous planning, inference p95 rose to 12.99 ms in a separate
+three-second-per-trial saturation test.
 
 The 137-test suite passed on both GPUs with CUDA Toolkit 12.4 builds. Actual
 throughput and latency depend on the map, number of agents, host, model and
