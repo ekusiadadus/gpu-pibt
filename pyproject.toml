@@ -1,3 +1,54 @@
+[build-system]
+requires = ["scikit-build-core>=1.0,<2"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "gpu-pibt"
+version = "0.1.0"
+description = "CUDA Priority Inheritance with Backtracking for multi-agent path finding"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26,<3"]
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.md"]
+classifiers = [
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/ekusiadadus/gpu-pibt"
+Repository = "https://github.com/ekusiadadus/gpu-pibt"
+
+[tool.scikit-build]
+minimum-version = "1.0"
+cmake.version = ">=3.24"
+wheel.py-api = "py3"
+wheel.packages = ["gpu_pibt"]
+wheel.exclude = [
+  "gpu_pibt/*.cu",
+  "gpu_pibt/*.cuh",
+  "gpu_pibt/__pycache__/**",
+  "gpu_pibt/*.pyc",
+]
+sdist.inclusion-mode = "explicit"
+sdist.include = [
+  "CMakeLists.txt",
+  "cmake/*.in",
+  "gpu_pibt/*.py",
+  "gpu_pibt/*.cu",
+  "gpu_pibt/*.cuh",
+  "include/gpu_pibt/*.h",
+  "examples/native.c",
+  "LICENSE",
+  "NOTICE.md",
+  "README.md",
+  "pyproject.toml",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", ".reference/pypibt/src"]

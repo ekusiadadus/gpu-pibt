@@ -14,7 +14,48 @@ Distance jobs run in parallel. Each round applies reservations in priority
 order on the device to preserve seeded tie-breaking and backtracking.
 The CUDA random generator preserves NumPy PCG64's state across rounds.
 
-## Build
+## Install
+
+### Python
+
+On Linux x86-64 (including WSL2), install the prebuilt wheel into a Python
+3.11+ environment with access to an NVIDIA GPU and a CUDA 12.4-compatible driver.
+
+```sh
+python -m pip install --only-binary=gpu-pibt gpu-pibt==0.1.0
+```
+
+The distribution name is `gpu-pibt` and the import name is `gpu_pibt`.
+The wheel includes the native planner. Source builds require CMake 3.24+,
+a C++17 compiler and the CUDA Toolkit with `nvcc` on PATH.
+
+### C, C++ and CUDA
+
+Download `gpu-pibt-0.1.0-linux-x86_64-cuda12.tar.gz` from the
+[release assets](https://github.com/ekusiadadus/gpu-pibt/releases/tag/v0.1.0).
+Extract the SDK and pass its directory to CMake as a package prefix.
+
+```sh
+tar -xzf gpu-pibt-0.1.0-linux-x86_64-cuda12.tar.gz
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$PWD/gpu-pibt-0.1.0-linux-x86_64-cuda12"
+cmake --build build
+```
+
+In the consuming project's `CMakeLists.txt`, link the exported target:
+
+```cmake
+find_package(gpu_pibt 0.1 CONFIG REQUIRED)
+target_link_libraries(my_planner PRIVATE gpu_pibt::gpu_pibt)
+```
+
+Include `<gpu_pibt/gpu_pibt.h>` from host C, C++ or a CUDA translation unit.
+The public C function `gpu_pibt_solve_unweighted` computes distance fields
+and returns a joint path in caller-owned host buffers. The
+[native example](https://github.com/ekusiadadus/gpu-pibt/blob/v0.1.0/examples/native.c)
+shows the grid layout, RNG initialization and output sizing. Python also
+exposes incremental planning, scoring callbacks and multi-seed search.
+
+## Build from a checkout
 
 Use Linux with an NVIDIA GPU, a CUDA Toolkit with `nvcc`, a C++17 host
 compiler, and Python 3.12. The commands below run from the repository root.

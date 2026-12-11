@@ -10,6 +10,8 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
+#include <vector>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -641,3 +643,87 @@ extern "C" int pibt_fast_step(
 }
 
 #include "portfolio.cuh"
+
+#include "../include/gpu_pibt/gpu_pibt.h"
+
+extern "C" int gpu_pibt_solve_unweighted(
+    int height, int width, int agents, int max_steps,
+    const uint8_t *grid, const int32_t *starts, const int32_t *goals,
+    uint64_t rng[6], int32_t *trace, size_t trace_capacity,
+    size_t *trace_length, char *error, size_t error_capacity
+) {
+    if (trace_length) *trace_length = 0;
+    if (error && error_capacity) error[0] = '\0';
+    try {
+        static_assert(std::is_same<int, int32_t>::value, "PIBT requires int32_t to be int");
+        static_assert(sizeof(Random) == 6 * sizeof(uint64_t), "PCG64 ABI changed");
+        if (!grid || !starts || !goals || !rng || !trace || !trace_length ||
+            height <= 0 || width <= 0 || agents <= 0 || max_steps < 0 ||
+            static_cast<size_t>(height) * width >=
+                static_cast<size_t>(std::numeric_limits<int>::max()))
+            throw std::invalid_argument("invalid dimensions or null PIBT input");
+        const size_t cells = static_cast<size_t>(height) * width;
+        const size_t count = static_cast<size_t>(agents);
+        const size_t frames = static_cast<size_t>(max_steps) + 1;
+        if (count > cells || frames > std::numeric_limits<size_t>::max() / count ||
+            frames * count > std::numeric_limits<size_t>::max() / sizeof(int32_t) ||
+            trace_capacity < frames * count ||
+            cells > std::numeric_limits<size_t>::max() / count ||
+            cells * count > std::numeric_limits<size_t>::max() / sizeof(double))
+            throw std::invalid_argument("PIBT input or trace capacity exceeds bounds");
+        if ((rng[2] & 1u) == 0 || rng[4] > 1 || rng[5] > UINT32_MAX)
+            throw std::invalid_argument("invalid PCG64 state");
+        for (size_t cell = 0; cell < cells; ++cell)
+            if (grid[cell] > 1)
+                throw std::invalid_argument("grid values must be 0 or 1");
+        std::vector<uint8_t> occupied(cells, 0);
+        for (int agent = 0; agent < agents; ++agent) {
+            const int start = starts[agent], goal = goals[agent];
+            if (start < 0 || goal < 0 || static_cast<size_t>(start) >= cells ||
+                static_cast<size_t>(goal) >= cells || !grid[start] || !grid[goal])
+                throw std::invalid_argument("start or goal is outside passable grid");
+            if (occupied[start]++)
+                throw std::invalid_argument("starts must be distinct");
+        }
+        if (max_steps == 0) {
+            std::memcpy(trace, starts, count * sizeof(int32_t));
+            *trace_length = 1;
+            return 0;
+        }
+        std::vector<uint8_t> grids(cells * count);
+        for (size_t agent = 0; agent < count; ++agent)
+            std::memcpy(grids.data() + agent * cells, grid, cells);
+        std::vector<double> distances(cells * count);
+        char detail[512]{};
+        if (pibt_distances(height, width, agents, grids.data(),
+                           reinterpret_cast<const int *>(goals), nullptr,
+                           distances.data(), detail, sizeof(detail)))
+            throw std::runtime_error(detail);
+        for (double &distance : distances) {
+            if (!std::isfinite(distance)) distance = static_cast<double>(cells);
+        }
+        std::vector<int> owners(cells, agents), preferred(count, -1);
+        std::vector<int> steps(static_cast<size_t>(max_steps) * count);
+        Random state;
+        std::memcpy(&state, rng, sizeof(state));
+        int64_t metrics[5]{};
+        if (pibt_rollout(height, width, agents, 0, 1, max_steps,
+                         grid, owners.data(), distances.data(),
+                         reinterpret_cast<const int *>(starts),
+                         reinterpret_cast<const int *>(goals), preferred.data(),
+                         &state, steps.data(), metrics, detail, sizeof(detail)))
+            throw std::runtime_error(detail);
+        if (metrics[0] < 0 || metrics[0] > max_steps)
+            throw std::runtime_error("invalid PIBT rollout length");
+        const size_t ticks = static_cast<size_t>(metrics[0]);
+        std::memcpy(trace, starts, count * sizeof(int32_t));
+        std::memcpy(trace + count, steps.data(), ticks * count * sizeof(int32_t));
+        std::memcpy(rng, &state, sizeof(state));
+        *trace_length = ticks + 1;
+        return 0;
+    } catch (const std::exception &exception) {
+        if (error && error_capacity)
+            std::snprintf(error, error_capacity, "%s", exception.what());
+        return -1;
+    }
+}
